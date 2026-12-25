@@ -1,0 +1,913 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bubble Pop</title>
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor: none; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+</style>
+</head>
+<body>
+<canvas id="screen" width="1280" height="720"></canvas>
+<script>
+'use strict';
+/*
+  Bubble Pop - projector + webcam wall game (browser edition, 5 levels).
+  Runs in the projector's own browser (Google TV), a laptop, or a phone.
+  Must be served over HTTPS (e.g. Netlify / GitHub Pages) or the camera is blocked.
+
+  Remote / keyboard
+    OK (Enter)   start / skip a title card / play again
+    Up    or C   recalibrate (step out of camera view first); if automatic setup
+                 fails, you mark the 4 corners with the arrows
+    Down  or D   debug view (what the camera sees)
+    Right or +   easier to pop        Left or -   harder to pop
+
+  Design rule: nothing may MOVE inside a bubble's centre (the camera would
+  mistake it for a hand). Decorations are static or drift very slowly, and all
+  bubble shine sits on the rim, outside the sampled core.
+*/
+
+// ================================================================ settings
+const W = 1280, H = 720;
+const PROC_W = 320;               // camera processing width
+const DIFF_THRESH = 22;           // minimum per-pixel difference counted as motion
+const HUD_H = 96;                 // top bar; bubbles under it can't pop
+const STORE_KEY = 'bubblepop.calib.v1';
+let sens = 0.20;                  // fraction of a bubble's core that must see motion
+
+const LEVELS = [
+  { theme: 'sky',    goal: 10, max: 5, speed: [0.06, 0.09], r: [0.075, 0.100], wob: [0.015, 0.030] },
+  { theme: 'sea',    goal: 12, max: 6, speed: [0.07, 0.10], r: [0.070, 0.095], wob: [0.015, 0.035] },
+  { theme: 'space',  goal: 15, max: 7, speed: [0.08, 0.11], r: [0.065, 0.090], wob: [0.020, 0.040] },
+  { theme: 'candy',  goal: 18, max: 7, speed: [0.09, 0.12], r: [0.060, 0.085], wob: [0.020, 0.045] },
+  { theme: 'sunset', goal: 20, max: 8, speed: [0.10, 0.13], r: [0.055, 0.080], wob: [0.020, 0.050] },
+];
+const THEMES = {
+  sky:    { name: 'Bubble Sky',     style: 'soap', fill: 0.28, colors: ['#5fc8ff', '#ff86cf', '#a98cff', '#6fe8b8', '#ffd76a'] },
+  sea:    { name: 'Under the Sea',  style: 'soap', fill: 0.30, colors: ['#7ff7ff', '#9affd0', '#c2b5ff', '#fff59a', '#ffb3e6'] },
+  space:  { name: 'Outer Space',    style: 'orb',  colors: ['#ff6bd6', '#6be3ff', '#ffd36b', '#9b7bff', '#7bff9b'] },
+  candy:  { name: 'Candy Land',     style: 'gum',  colors: ['#ff4f98', '#ffad00', '#3fb8ff', '#8a5cff', '#2fd486', '#ff6b4a'] },
+  sunset: { name: 'Rainbow Sunset', style: 'soap', fill: 0.5, colors: ['#4fb3ff', '#a66bff', '#3fdc8f', '#ff4f98', '#ffe14d'] },
+};
+const GOLD = '#ffd23f';
+
+// ================================================================ elements
+const screen = document.getElementById('screen');
+const ctx = screen.getContext('2d');
+// The camera <video> is kept OUT of the page: TV browsers otherwise detect it
+// and draw their own player controls on top of the game.
+const video = document.createElement('video');
+video.muted = true; video.playsInline = true; video.autoplay = true; video.controls = false;
+video.setAttribute('playsinline', ''); video.setAttribute('disableremoteplayback', '');
+video.disablePictureInPicture = true;
+const proc = document.createElement('canvas');
+const pctx = proc.getContext('2d', { willReadFrequently: true });
+let CW = PROC_W, CH = 240;
+
+// ================================================================ small helpers
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const rand = (a, b) => a + Math.random() * (b - a);
+const pick = arr => arr[(Math.random() * arr.length) | 0];
+const TAU = Math.PI * 2;
+function rgba(hex, a) {
+  const n = parseInt(hex.slice(1), 16);
+  return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`;
+}
+function seeded(seed) {                         // deterministic decorations
+  return () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+}
+function roundRect(g, x, y, w, h, r) {
+  g.beginPath();
+  g.moveTo(x + r, y); g.lineTo(x + w - r, y); g.arcTo(x + w, y, x + w, y + r, r);
+  g.lineTo(x + w, y + h - r); g.arcTo(x + w, y + h, x + w - r, y + h, r);
+  g.lineTo(x + r, y + h); g.arcTo(x, y + h, x, y + h - r, r);
+  g.lineTo(x, y + r); g.arcTo(x, y, x + r, y, r); g.closePath();
+}
+function starPath(g, x, y, R, r, n = 5, rot = -Math.PI / 2) {
+  g.beginPath();
+  for (let i = 0; i < 2 * n; i++) {
+    const rad = i % 2 ? r : R, a = rot + i * Math.PI / n;
+    g.lineTo(x + rad * Math.cos(a), y + rad * Math.sin(a));
+  }
+  g.closePath();
+}
+function text(t, x, y, size, color = '#fff', align = 'center', outline = 'rgba(0,0,0,0.45)') {
+  ctx.font = `800 ${size}px system-ui, Roboto, "Segoe UI", sans-serif`;
+  ctx.textAlign = align; ctx.textBaseline = 'middle';
+  if (outline) {
+    ctx.lineJoin = 'round'; ctx.lineWidth = Math.max(3, size * 0.14);
+    ctx.strokeStyle = outline; ctx.strokeText(t, x, y);
+  }
+  ctx.fillStyle = color; ctx.fillText(t, x, y);
+}
+
+// ================================================================ storage
+function loadCalib() { try { return JSON.parse(localStorage.getItem(STORE_KEY)); } catch (e) { return null; } }
+function saveCalib(o) { try { localStorage.setItem(STORE_KEY, JSON.stringify(o)); } catch (e) {} }
+
+// ================================================================ homography
+function solveHomography(src, dst) {
+  const A = [], b = [];
+  for (let i = 0; i < 4; i++) {
+    const [x, y] = src[i], [u, v] = dst[i];
+    A.push([x, y, 1, 0, 0, 0, -x * u, -y * u]); b.push(u);
+    A.push([0, 0, 0, x, y, 1, -x * v, -y * v]); b.push(v);
+  }
+  const n = 8;
+  for (let c = 0; c < n; c++) {
+    let p = c;
+    for (let r = c + 1; r < n; r++) if (Math.abs(A[r][c]) > Math.abs(A[p][c])) p = r;
+    [A[c], A[p]] = [A[p], A[c]]; [b[c], b[p]] = [b[p], b[c]];
+    if (Math.abs(A[c][c]) < 1e-12) return null;
+    for (let r = c + 1; r < n; r++) {
+      const f = A[r][c] / A[c][c];
+      for (let k = c; k < n; k++) A[r][k] -= f * A[c][k];
+      b[r] -= f * b[c];
+    }
+  }
+  const h = new Array(n);
+  for (let r = n - 1; r >= 0; r--) {
+    let s = b[r];
+    for (let k = r + 1; k < n; k++) s -= A[r][k] * h[k];
+    h[r] = s / A[r][r];
+  }
+  return [...h, 1];
+}
+function applyH(m, x, y) {
+  const w = m[6] * x + m[7] * y + m[8];
+  return [(m[0] * x + m[1] * y + m[2]) / w, (m[3] * x + m[4] * y + m[5]) / w];
+}
+
+// ================================================================ camera + motion
+let camReady = false, camError = null;
+let grayA, grayB, mask, maskRaw, maskClean;
+let lastVT = -1, lastProc = 0, havePrev = false, maskVersion = 0, thr = DIFF_THRESH;
+const hist = new Uint32Array(256);
+
+async function startCamera() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    camError = 'Camera not available. The page must be opened over HTTPS.'; return;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: { ideal: 'environment' } }, audio: false });
+    video.srcObject = stream;
+    await video.play().catch(() => {});
+    await new Promise(r => { if (video.videoWidth) r(); else video.addEventListener('loadedmetadata', r, { once: true }); });
+    CW = PROC_W;
+    CH = Math.round(PROC_W * video.videoHeight / video.videoWidth) || 240;
+    proc.width = CW; proc.height = CH;
+    const N = CW * CH;
+    grayA = new Uint8Array(N); grayB = new Uint8Array(N);
+    mask = new Uint8Array(N); maskRaw = new Uint8Array(N); maskClean = new Uint8Array(N);
+    camReady = true;
+    setTimeout(() => {               // some browsers only deliver frames from an attached element
+      if (video.readyState < 2 && !video.isConnected) {
+        video.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0;pointer-events:none';
+        document.body.appendChild(video); video.play().catch(() => {});
+      }
+    }, 3000);
+  } catch (e) {
+    camError = 'Camera blocked or missing (' + (e.name || e) + '). Allow camera access and reload.';
+  }
+}
+
+function grabGray(out) {
+  pctx.drawImage(video, 0, 0, CW, CH);
+  const d = pctx.getImageData(0, 0, CW, CH).data;
+  for (let i = 0, j = 0; i < out.length; i++, j += 4) out[i] = (d[j] * 77 + d[j + 1] * 150 + d[j + 2] * 29) >> 8;
+  return out;
+}
+
+function updateMotion(now) {
+  if (!camReady || video.readyState < 2) return;
+  const t = video.currentTime;
+  if (t === lastVT && now - lastProc < 50) return;
+  lastVT = t; lastProc = now;
+  const cur = grabGray(grayA), prev = grayB, N = cur.length;
+  if (havePrev) {
+    hist.fill(0);
+    let total = 0, changed = 0;
+    for (let i = 0; i < N; i++) {
+      const d = Math.abs(cur[i] - prev[i]);
+      hist[d]++; total += d;
+      const m = d > thr ? 1 : 0;
+      maskRaw[i] = m; changed += m;
+    }
+    // adapt the threshold to camera noise (median frame difference)
+    let acc = 0, med = 0;
+    for (let k = 0; k < 256; k++) { acc += hist[k]; if (acc >= N / 2) { med = k; break; } }
+    thr = Math.max(DIFF_THRESH, med * 4 + 8);
+    if (total > 0) {                                  // total 0 = duplicate frame
+      if (changed > 0.4 * N) mask.fill(0);            // exposure jump / camera bump
+      else { despeckle(maskRaw, maskClean); dilate(maskClean, mask); }
+      maskVersion++;
+    }
+  }
+  grayA = prev; grayB = cur; havePrev = true;
+}
+
+function despeckle(src, dst) {
+  // keep a pixel only if at least 4 of its 3x3 neighbourhood moved:
+  // camera noise is scattered specks, a hand is a solid blob
+  dst.fill(0);
+  for (let y = 1; y < CH - 1; y++) for (let x = 1; x < CW - 1; x++) {
+    const i = y * CW + x;
+    if (!src[i]) continue;
+    const s = src[i - CW - 1] + src[i - CW] + src[i - CW + 1] + src[i - 1] + src[i] + src[i + 1]
+            + src[i + CW - 1] + src[i + CW] + src[i + CW + 1];
+    dst[i] = s >= 4 ? 1 : 0;
+  }
+}
+
+function dilate(src, dst) {
+  for (let y = 0; y < CH; y++) {
+    const y0 = Math.max(0, y - 1), y1 = Math.min(CH - 1, y + 1);
+    for (let x = 0; x < CW; x++) {
+      const x0 = Math.max(0, x - 1), x1 = Math.min(CW - 1, x + 1);
+      let m = 0;
+      for (let yy = y0; yy <= y1 && !m; yy++)
+        for (let xx = x0; xx <= x1; xx++) if (src[yy * CW + xx]) { m = 1; break; }
+      dst[y * CW + x] = m;
+    }
+  }
+}
+
+// ================================================================ calibration
+let Hp2c = null, calibView = null;
+
+async function avgGray(n) {
+  const acc = new Float32Array(CW * CH), tmp = new Uint8Array(CW * CH);
+  for (let k = 0; k < n; k++) {
+    await sleep(45); grabGray(tmp);
+    for (let i = 0; i < acc.length; i++) acc[i] += tmp[i];
+  }
+  for (let i = 0; i < acc.length; i++) acc[i] /= n;
+  return acc;
+}
+
+function findDot(on, off) {
+  // light ADDED by the dot, (on - off) captured back to back
+  const diff = new Float32Array(CW * CH);
+  for (let i = 0; i < diff.length; i++) diff[i] = Math.max(0, on[i] - off[i]);
+  let best = -1, bx = 0, by = 0;
+  for (let y = 1; y < CH - 1; y++) for (let x = 1; x < CW - 1; x++) {
+    let s = 0;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) s += diff[(y + dy) * CW + x + dx];
+    if (s > best) { best = s; bx = x; by = y; }
+  }
+  const peak = best / 9;
+  if (peak < 20) return { pt: null, peak };
+  let sx = 0, sy = 0, sw = 0;
+  const R = Math.round(CW * 0.08);
+  for (let y = Math.max(0, by - R); y < Math.min(CH, by + R); y++)
+    for (let x = Math.max(0, bx - R); x < Math.min(CW, bx + R); x++) {
+      const d = diff[y * CW + x];
+      if (d > 0.5 * peak) { sx += x * d; sy += y * d; sw += d; }
+    }
+  return { pt: sw ? [sx / sw, sy / sw] : null, peak };
+}
+
+function quadOK(q) {
+  let sign = 0, area = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = q[i], b = q[(i + 1) % 4], c = q[(i + 2) % 4];
+    const cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+    if (cross === 0) return false;
+    if (sign === 0) sign = Math.sign(cross); else if (Math.sign(cross) !== sign) return false;
+    area += a[0] * b[1] - b[0] * a[1];
+  }
+  return Math.abs(area) / 2 > 0.02 * CW * CH;
+}
+
+async function calibrate() {
+  state = 'calibrating';
+  const mx = W * 0.20, my = H * 0.22, dotR = H * 0.06;
+  const projPts = [[mx, my], [W - mx, my], [W - mx, H - my], [mx, H - my]];
+  calibView = { msg: ['Getting ready...', 'Grown-ups: please step out of the camera view'] };
+  await sleep(2500);
+  calibView = { black: true }; await sleep(1500);
+  const camPts = [];
+  let fail = null;
+  for (let i = 0; i < 4; i++) {
+    calibView = { black: true }; await sleep(700);
+    const off = await avgGray(3);
+    calibView = { dot: projPts[i], r: dotR }; await sleep(900);
+    const on = await avgGray(3);
+    const r = findDot(on, off);
+    if (!r.pt) { fail = `dot ${i + 1} not seen (contrast ${Math.round(r.peak)})`; break; }
+    camPts.push(r.pt);
+  }
+  calibView = null;
+  if (!fail && !quadOK(camPts)) fail = 'dots found in the wrong places';
+  if (!fail) {
+    Hp2c = solveHomography(projPts, camPts);
+    saveCalib({ Hp2c, CW, CH });
+    afterCalib();
+  } else {
+    startManual('Auto setup failed: ' + fail);
+  }
+}
+
+const CORNERS = ['TOP-LEFT', 'TOP-RIGHT', 'BOTTOM-RIGHT', 'BOTTOM-LEFT'];
+let manual = null;
+function startManual(reason) { manual = { i: 0, pts: [], cur: [CW / 2, CH / 2], reason }; state = 'manual'; }
+function manualRect() {
+  const top = 110, avail = H - top - 20;
+  const sc = Math.min(W / CW, avail / CH), fw = CW * sc, fh = CH * sc;
+  return { x: (W - fw) / 2, y: top, w: fw, h: fh, sc };
+}
+function manualKey(e) {
+  const k = e.key, step = e.repeat ? 3 : 0.75;
+  if (k === 'ArrowLeft') manual.cur[0] -= step;
+  else if (k === 'ArrowRight') manual.cur[0] += step;
+  else if (k === 'ArrowUp') manual.cur[1] -= step;
+  else if (k === 'ArrowDown') manual.cur[1] += step;
+  else if (isOK(e)) {
+    manual.pts.push(manual.cur.slice());
+    if (++manual.i === 4) {
+      if (quadOK(manual.pts)) {
+        Hp2c = solveHomography([[0, 0], [W, 0], [W, H], [0, H]], manual.pts);
+        saveCalib({ Hp2c, CW, CH });
+        manual = null; afterCalib();
+      } else startManual('Those corners did not make a clean shape - try again');
+      e.preventDefault(); return;
+    }
+  } else return;
+  manual.cur[0] = Math.min(CW - 1, Math.max(0, manual.cur[0]));
+  manual.cur[1] = Math.min(CH - 1, Math.max(0, manual.cur[1]));
+  e.preventDefault();
+}
+
+// ================================================================ artwork (all static, drawn once)
+const bgCache = {};
+function background(name) {
+  if (bgCache[name]) return bgCache[name];
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const g = c.getContext('2d'), rnd = seeded(name.length * 977 + 13);
+  const vgrad = stops => { const gr = g.createLinearGradient(0, 0, 0, H); stops.forEach(([o, col]) => gr.addColorStop(o, col)); g.fillStyle = gr; g.fillRect(0, 0, W, H); };
+  const hill = (base, amp, color, f, ph) => {
+    g.fillStyle = color; g.beginPath(); g.moveTo(0, H);
+    for (let x = 0; x <= W; x += 16) g.lineTo(x, base - amp * (0.5 + 0.5 * Math.sin(x * f + ph)));
+    g.lineTo(W, H); g.closePath(); g.fill();
+  };
+  const glow = (x, y, r, core, halo) => {
+    const gr = g.createRadialGradient(x, y, r * 0.6, x, y, r * 2.4);
+    gr.addColorStop(0, rgba(halo, 0.55)); gr.addColorStop(1, rgba(halo, 0));
+    g.fillStyle = gr; g.beginPath(); g.arc(x, y, r * 2.4, 0, TAU); g.fill();
+    g.fillStyle = core; g.beginPath(); g.arc(x, y, r, 0, TAU); g.fill();
+  };
+  if (name === 'sky') {
+    vgrad([[0, '#2f7fe0'], [0.6, '#8fcdfc'], [1, '#d4f0ff']]);
+    glow(1120, 190, 62, '#fff3a8', '#ffd447');
+    g.strokeStyle = 'rgba(255,230,120,0.5)'; g.lineWidth = 6; g.lineCap = 'round';
+    for (let i = 0; i < 12; i++) { const a = i * TAU / 12; g.beginPath(); g.moveTo(1120 + 82 * Math.cos(a), 190 + 82 * Math.sin(a)); g.lineTo(1120 + 108 * Math.cos(a), 190 + 108 * Math.sin(a)); g.stroke(); }
+    hill(H - 70, 70, '#8ad977', 0.004, 1); hill(H - 30, 46, '#5dbb5d', 0.006, 3);
+    g.fillStyle = '#ffffff';                                   // little flowers
+    for (let i = 0; i < 26; i++) {
+      const x = rnd() * W, y = H - 20 - rnd() * 30;
+      g.fillStyle = pick(['#fff', '#ffe066', '#ff9ccf']);
+      for (let p = 0; p < 5; p++) { g.beginPath(); g.arc(x + 5 * Math.cos(p * TAU / 5), y + 5 * Math.sin(p * TAU / 5), 4, 0, TAU); g.fill(); }
+      g.fillStyle = '#ffb000'; g.beginPath(); g.arc(x, y, 3, 0, TAU); g.fill();
+    }
+  } else if (name === 'sea') {
+    vgrad([[0, '#1590b8'], [0.55, '#0a6487'], [1, '#05405a']]);
+    g.fillStyle = 'rgba(255,255,255,0.07)';                     // light rays
+    for (let i = 0; i < 6; i++) {
+      const x = 80 + i * 230 + rnd() * 60;
+      g.beginPath(); g.moveTo(x, 0); g.lineTo(x + 70, 0); g.lineTo(x + 240, H); g.lineTo(x + 90, H); g.closePath(); g.fill();
+    }
+    hill(H - 40, 24, '#e2c98f', 0.01, 0.5);
+    for (let i = 0; i < 14; i++) {                              // seaweed
+      const x = 40 + rnd() * (W - 80), h = 110 + rnd() * 130;
+      g.strokeStyle = pick(['#1fa36e', '#2bbf7e', '#178a5c']); g.lineWidth = 11; g.lineCap = 'round';
+      g.beginPath(); g.moveTo(x, H - 30);
+      g.bezierCurveTo(x - 30, H - 30 - h * 0.35, x + 30, H - 30 - h * 0.7, x - 6, H - 30 - h); g.stroke();
+    }
+    for (let i = 0; i < 4; i++) {                               // starfish + shells
+      const x = 100 + rnd() * (W - 200);
+      g.fillStyle = pick(['#ff7f50', '#ffb347', '#ff6f91']);
+      starPath(g, x, H - 22, 18, 8); g.fill();
+    }
+    const fish = (x, y, s, col, dir) => {                       // static fish friends
+      g.fillStyle = col;
+      g.beginPath(); g.ellipse(x, y, 34 * s, 20 * s, 0, 0, TAU); g.fill();
+      g.beginPath(); g.moveTo(x - dir * 30 * s, y); g.lineTo(x - dir * 58 * s, y - 18 * s); g.lineTo(x - dir * 58 * s, y + 18 * s); g.closePath(); g.fill();
+      g.fillStyle = '#fff'; g.beginPath(); g.arc(x + dir * 16 * s, y - 5 * s, 6 * s, 0, TAU); g.fill();
+      g.fillStyle = '#123'; g.beginPath(); g.arc(x + dir * 18 * s, y - 5 * s, 3 * s, 0, TAU); g.fill();
+    };
+    fish(180, H - 120, 1, '#ffb703', 1); fish(1090, H - 150, 0.8, '#ff5d8f', -1);
+  } else if (name === 'space') {
+    vgrad([[0, '#06061c'], [0.6, '#171041'], [1, '#33145a']]);
+    for (let i = 0; i < 220; i++) {
+      g.fillStyle = `rgba(255,255,255,${0.35 + rnd() * 0.65})`;
+      g.beginPath(); g.arc(rnd() * W, rnd() * H, 0.6 + rnd() * 1.6, 0, TAU); g.fill();
+    }
+    g.fillStyle = 'rgba(255,255,255,0.9)';
+    for (let i = 0; i < 10; i++) { starPath(g, rnd() * W, 110 + rnd() * (H - 150), 7, 2, 4, 0); g.fill(); }
+    const pg = g.createRadialGradient(170, 560, 10, 190, 580, 90);   // ringed planet
+    pg.addColorStop(0, '#ffcf7a'); pg.addColorStop(1, '#e0603a');
+    g.fillStyle = pg; g.beginPath(); g.arc(190, 580, 80, 0, TAU); g.fill();
+    g.strokeStyle = 'rgba(255,220,170,0.8)'; g.lineWidth = 9;
+    g.beginPath(); g.ellipse(190, 580, 140, 32, -0.25, 0, TAU); g.stroke();
+    g.fillStyle = '#c9c9d6'; g.beginPath(); g.arc(1130, 610, 48, 0, TAU); g.fill();   // moon
+    g.fillStyle = '#a9a9ba';
+    [[1115, 595, 10], [1145, 625, 8], [1140, 595, 5]].forEach(([x, y, r]) => { g.beginPath(); g.arc(x, y, r, 0, TAU); g.fill(); });
+  } else if (name === 'candy') {
+    vgrad([[0, '#ffc8ea'], [0.6, '#efbdff'], [1, '#c9b4ff']]);
+    hill(H - 60, 60, '#ff9fd0', 0.005, 2); hill(H - 25, 40, '#ff7fbf', 0.007, 0);
+    for (let i = 0; i < 6; i++) {                               // lollipops
+      const x = 90 + i * 220 + rnd() * 40, top = H - 150 - rnd() * 60;
+      g.fillStyle = '#fff'; g.fillRect(x - 4, top, 8, H - top);
+      const c1 = pick(['#ff4f98', '#3fb8ff', '#2fd486', '#ffad00']);
+      for (let k = 0; k < 4; k++) {
+        g.fillStyle = k % 2 ? '#fff' : c1;
+        g.beginPath(); g.arc(x, top, 38 - k * 9, 0, TAU); g.fill();
+      }
+    }
+    g.fillStyle = 'rgba(255,255,255,0.8)';                      // sprinkles
+    for (let i = 0; i < 60; i++) {
+      g.save(); g.translate(rnd() * W, 110 + rnd() * (H - 260)); g.rotate(rnd() * TAU);
+      g.fillStyle = pick(['#ff4f98', '#3fb8ff', '#ffad00', '#ffffff', '#2fd486']);
+      g.fillRect(-6, -2, 12, 4); g.restore();
+    }
+  } else {                                                      // sunset
+    vgrad([[0, '#4b2a86'], [0.45, '#ff6f91'], [0.8, '#ff9a5a'], [1, '#ffc46b']]);
+    const cols = ['#ff3b3b', '#ff9f1c', '#ffe14d', '#4dd96b', '#3fa9ff', '#8a5cff'];
+    cols.forEach((col, i) => {
+      g.strokeStyle = rgba(col, 0.35); g.lineWidth = 22;
+      g.beginPath(); g.arc(W / 2, H + 80, 560 - i * 22, Math.PI, TAU); g.stroke();
+    });
+    glow(W / 2, H - 110, 110, '#ffe28a', '#ffb347');
+    hill(H - 80, 60, '#5a2d72', 0.004, 2); hill(H - 35, 45, '#3a1a50', 0.006, 0.5);
+  }
+  return (bgCache[name] = c);
+}
+
+// soft cloud sprites for the sky (drift slowly: too slow for the camera to notice)
+const cloudSprite = (() => {
+  const c = document.createElement('canvas'); c.width = 300; c.height = 140;
+  const g = c.getContext('2d');
+  [[80, 85, 55], [140, 65, 65], [200, 85, 55], [140, 95, 60], [240, 95, 40], [50, 100, 38]].forEach(([x, y, r]) => {
+    const gr = g.createRadialGradient(x, y, r * 0.2, x, y, r);
+    gr.addColorStop(0, 'rgba(255,255,255,0.95)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+    g.fillStyle = gr; g.beginPath(); g.arc(x, y, r, 0, TAU); g.fill();
+  });
+  return c;
+})();
+const clouds = [[100, 150, 1], [520, 230, 0.8], [900, 140, 1.1], [1250, 260, 0.7]];
+function drawClouds(dt) {
+  for (const c of clouds) {
+    c[0] += 7 * dt; if (c[0] > W + 50) c[0] = -350;
+    ctx.drawImage(cloudSprite, c[0], c[1], 300 * c[2], 140 * c[2]);
+  }
+}
+
+// bubble sprites, drawn once per style/colour; all detail on the rim
+const SPR = 160, SR = 56, SC = 80;
+const spriteCache = {};
+function bubbleSprite(style, color, gold, fill = 0.2) {
+  const key = style + color + (gold ? 'g' : '') + fill;
+  if (spriteCache[key]) return spriteCache[key];
+  const c = document.createElement('canvas'); c.width = c.height = SPR;
+  const g = c.getContext('2d');
+  const circle = r => { g.beginPath(); g.arc(SC, SC, r, 0, TAU); };
+  const shine = () => {
+    g.strokeStyle = 'rgba(255,255,255,0.9)'; g.lineWidth = SR * 0.08; g.lineCap = 'round';
+    g.beginPath(); g.arc(SC, SC, SR * 0.85, 3.55, 4.45); g.stroke();
+    g.fillStyle = 'rgba(255,255,255,0.9)';
+    g.beginPath(); g.arc(SC + SR * 0.85 * Math.cos(4.75), SC + SR * 0.85 * Math.sin(4.75), SR * 0.05, 0, TAU); g.fill();
+  };
+  if (gold || style === 'soap') {
+    g.fillStyle = rgba(color, gold ? 0.4 : fill); circle(SR); g.fill();
+    const gr = g.createRadialGradient(SC, SC, SR * 0.7, SC, SC, SR);
+    gr.addColorStop(0, rgba(color, 0)); gr.addColorStop(0.7, rgba(color, gold ? 0.8 : 0.55)); gr.addColorStop(1, 'rgba(255,255,255,0.95)');
+    g.fillStyle = gr; circle(SR); g.fill();
+    [['#ff7ad9', 0.3, 1.3], ['#7affd2', 2.1, 3.0], ['#fff27a', 4.9, 5.8]].forEach(([col, a0, a1]) => {
+      g.strokeStyle = rgba(col, 0.55); g.lineWidth = SR * 0.07; g.beginPath(); g.arc(SC, SC, SR * 0.9, a0, a1); g.stroke();
+    });
+    shine();
+    if (gold) {
+      g.fillStyle = '#fff6c2';
+      for (let i = 0; i < 4; i++) { const a = i * TAU / 4 + 0.4; starPath(g, SC + SR * 1.12 * Math.cos(a), SC + SR * 1.12 * Math.sin(a), 9, 3, 4, 0); g.fill(); }
+    }
+  } else if (style === 'orb') {
+    const gl = g.createRadialGradient(SC, SC, SR, SC, SC, SR * 1.4);
+    gl.addColorStop(0, rgba(color, 0.5)); gl.addColorStop(1, rgba(color, 0));
+    g.fillStyle = gl; circle(SR * 1.4); g.fill();
+    g.fillStyle = rgba(color, 0.6); circle(SR); g.fill();
+    const rim = g.createRadialGradient(SC, SC, SR * 0.78, SC, SC, SR);
+    rim.addColorStop(0, rgba(color, 0)); rim.addColorStop(1, 'rgba(255,255,255,0.85)');
+    g.fillStyle = rim; circle(SR); g.fill();
+    shine();
+  } else {                                                      // gum (solid)
+    g.fillStyle = color; circle(SR); g.fill();
+    const rim = g.createRadialGradient(SC, SC, SR * 0.8, SC, SC, SR);
+    rim.addColorStop(0, 'rgba(0,0,0,0)'); rim.addColorStop(1, 'rgba(0,0,0,0.28)');
+    g.fillStyle = rim; circle(SR); g.fill();
+    shine();
+  }
+  return (spriteCache[key] = c);
+}
+function drawSprite(spr, x, y, r) { const s = r / SR; ctx.drawImage(spr, x - SC * s, y - SC * s, SPR * s, SPR * s); }
+
+// ================================================================ game state
+let state = 'start';      // start | calibrating | manual | intro | play | levelup | finished
+let level = 0, progress = 0, totalPops = 0, phaseUntil = 0, graceUntil = 0, gameStarted = false;
+let bubbles = [], drops = [], rings = [], floaters = [], confetti = [], ghosts = [];
+let debug = false, nextSpawn = 0, bannerText = null, bannerUntil = 0;
+function banner(t, ms) { bannerText = t; bannerUntil = performance.now() + ms; }
+const isOK = e => e.key === 'Enter' || e.key === ' ' || e.key === 'Select' || e.keyCode === 23;
+
+// sample points in the inner 55% of a bubble (rim and shine are never sampled)
+const SAMPLES = [[0, 0]];
+[[8, 0.20], [12, 0.38], [16, 0.55]].forEach(([n, r]) => {
+  for (let i = 0; i < n; i++) { const a = TAU * i / n; SAMPLES.push([r * Math.cos(a), r * Math.sin(a)]); }
+});
+
+function beginLevel(i) {
+  level = i; progress = 0; bubbles = []; ghosts = [];
+  state = 'intro'; phaseUntil = performance.now() + 2800;
+  introChime();
+}
+function afterCalib() {               // back to the current level's title card
+  bubbles = []; havePrev = false;
+  if (!gameStarted) { gameStarted = true; totalPops = 0; beginLevel(0); }
+  else { state = 'intro'; phaseUntil = performance.now() + 2200; }
+}
+function startPlay(now) { state = 'play'; havePrev = false; graceUntil = now + 900; nextSpawn = now + 300; }
+
+function newBubble() {
+  const L = LEVELS[level], th = THEMES[L.theme];
+  const r = rand(L.r[0], L.r[1]) * H, wob = rand(L.wob[0], L.wob[1]) * W;
+  let x0 = 0;
+  for (let tries = 0; tries < 8; tries++) {     // don't spawn on top of a bubble that's still low
+    x0 = r + wob + Math.random() * (W - 2 * (r + wob));
+    if (!bubbles.some(o => o.y > H - 3 * o.r && Math.abs(o.x0 - x0) < (o.r + r) * 1.3)) break;
+  }
+  const gold = Math.random() < 0.08;
+  const color = gold ? GOLD : pick(th.colors);
+  return { x0, x: x0, y: H + r, r, wob, vy: -rand(L.speed[0], L.speed[1]) * H, phase: rand(0, TAU),
+           gold, color, spr: bubbleSprite(th.style, color, gold, th.fill) };
+}
+
+// Is this spot covered by something the game itself just drew or erased?
+// (camera lags ~0.25 s, so recent positions count too)
+function segDist2(px, py, ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay, L = dx * dx + dy * dy;
+  const t = L ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / L)) : 0;
+  const qx = ax + t * dx - px, qy = ay + t * dy - py;
+  return qx * qx + qy * qy;
+}
+function coveredByEffect(px, py) {
+  for (const z of ghosts) if ((px - z.x) ** 2 + (py - z.y) ** 2 < (z.r * 1.15) ** 2) return true;
+  for (const d of drops) if (segDist2(px, py, d.x - d.vx * 0.25, d.y - d.vy * 0.25, d.x, d.y) < 576) return true;
+  for (const r of rings) {
+    const dd = Math.hypot(px - r.x, py - r.y);
+    const r0 = r.r * (1 + 0.8 * Math.max(0, (r.t - 0.25) / 0.4)), r1 = r.r * (1 + 0.8 * Math.min(1, r.t / 0.4));
+    if (dd > r0 - 14 && dd < r1 + 14) return true;
+  }
+  for (const f of floaters) if (Math.abs(px - f.x) < 45 && py > f.y - 30 && py < f.y + 50) return true;
+  return false;
+}
+
+function motionFraction(b) {
+  let hit = 0, valid = 0;
+  for (const [sx, sy] of SAMPLES) {
+    const px = b.x + sx * b.r, py = b.y + sy * b.r;
+    let skip = false;                           // another bubble's moving rim isn't a hand
+    for (const o of bubbles) {
+      if (o === b) continue;
+      if (Math.abs(Math.hypot(px - o.x, py - o.y) - o.r) < 0.5 * o.r) { skip = true; break; }
+    }
+    if (skip || coveredByEffect(px, py)) continue;
+    valid++;
+    const [cx, cy] = applyH(Hp2c, px, py);
+    const xi = cx | 0, yi = cy | 0;
+    if (xi >= 0 && yi >= 0 && xi < CW && yi < CH && mask[yi * CW + xi]) hit++;
+  }
+  return valid >= SAMPLES.length / 2 ? hit / valid : 0;
+}
+
+function burst(b, scored) {
+  const n = b.gold ? 18 : 12;
+  for (let i = 0; i < n; i++) {
+    const a = TAU * i / n + rand(-0.2, 0.2), sp = rand(1.6, 3.2) * b.r;
+    drops.push({ x: b.x, y: b.y, vx: sp * Math.cos(a), vy: sp * Math.sin(a), life: 0.55, max: 0.55, color: b.color, star: b.gold });
+  }
+  rings.push({ x: b.x, y: b.y, r: b.r, t: 0, color: b.color });
+  if (scored) floaters.push({ x: b.x, y: b.y, t: 0, txt: b.gold ? '+3' : '+1', color: b.gold ? GOLD : '#fff' });
+}
+
+function pop(b, now) {
+  const pts = b.gold ? 3 : 1;
+  progress += pts; totalPops += pts;
+  burst(b, true);
+  b.gold ? goldSound() : popSound();
+  ghosts.push({ x: b.x, y: b.y, r: b.r, until: now + 400 });    // the vanished bubble isn't a hand
+  if (progress >= LEVELS[level].goal) levelComplete(now);
+}
+
+function levelComplete(now) {
+  for (const b of bubbles) burst(b, false);      // pop everything left, for fun
+  bubbles = [];
+  state = 'levelup'; phaseUntil = now + 4000;
+  confettiBurst(160);
+  fanfare();
+}
+function finishGame() { state = 'finished'; confettiBurst(220); victory(); }
+
+function confettiBurst(n) {
+  const cols = ['#ff4f98', '#ffd23f', '#3fb8ff', '#2fd486', '#8a5cff', '#ff7a3f', '#ffffff'];
+  for (let i = 0; i < n; i++) confetti.push({
+    x: rand(0, W), y: rand(-H * 0.6, -10), vx: rand(-40, 40), vy: rand(120, 260),
+    rot: rand(0, TAU), vr: rand(-6, 6), w: rand(8, 16), h: rand(5, 9), color: pick(cols) });
+}
+
+function updateEffects(dt) {
+  for (const d of drops) { d.x += d.vx * dt; d.y += d.vy * dt; d.vy += 300 * dt; d.life -= dt; }
+  drops = drops.filter(d => d.life > 0);
+  for (const r of rings) r.t += dt;
+  rings = rings.filter(r => r.t < 0.65);     // drawn until 0.4 s, tracked longer for camera lag
+  for (const f of floaters) { f.t += dt; f.y -= 70 * dt; }
+  floaters = floaters.filter(f => f.t < 0.9);
+  for (const c of confetti) { c.x += c.vx * dt; c.y += c.vy * dt; c.rot += c.vr * dt; }
+  confetti = confetti.filter(c => c.y < H + 20);
+}
+
+function updatePlay(dt, now) {
+  const L = LEVELS[level];
+  if (now > nextSpawn && bubbles.length < L.max) {
+    bubbles.push(newBubble());
+    nextSpawn = now + rand(450, 1100);
+  }
+  ghosts = ghosts.filter(z => z.until > now);
+  const t = now / 1000, keep = [];
+  for (const b of bubbles) {
+    b.y += b.vy * dt;
+    b.x = b.x0 + b.wob * Math.sin(0.8 * t + b.phase);
+    if (b.y + b.r < 0) continue;
+    if (Hp2c && b.seen !== maskVersion && now > graceUntil) {   // once per new camera frame
+      b.seen = maskVersion;
+      const canPop = b.y < H - 0.7 * b.r && b.y - b.r > HUD_H
+        && !(bannerText && now < bannerUntil + 500 && b.y > H - 110 - b.r && Math.abs(b.x - W / 2) < 420 + b.r)
+        && !(debug && b.x > W - 340 - b.r && b.y > H - 270 - b.r);
+      const frac = canPop ? motionFraction(b) : 0;
+      b.heat = frac > sens ? (b.heat || 0) + 1 : 0;
+      // motion on 2 camera frames in a row, or a very strong hit = a real hand
+      if (frac > 0.5 || b.heat >= 2) { pop(b, now); if (state !== 'play') return; continue; }
+    }
+    keep.push(b);
+  }
+  bubbles = keep;
+}
+
+// ================================================================ drawing
+function drawEffects() {
+  for (const r of rings) {
+    if (r.t >= 0.4) continue;
+    const k = r.t / 0.4;
+    ctx.globalAlpha = 1 - k; ctx.strokeStyle = '#fff'; ctx.lineWidth = 6 * (1 - k) + 1;
+    ctx.beginPath(); ctx.arc(r.x, r.y, r.r * (1 + 0.8 * k), 0, TAU); ctx.stroke();
+  }
+  for (const d of drops) {
+    ctx.globalAlpha = Math.max(0, d.life / d.max); ctx.fillStyle = d.color;
+    if (d.star) { starPath(ctx, d.x, d.y, 9, 4); ctx.fill(); }
+    else { ctx.beginPath(); ctx.arc(d.x, d.y, 3 + 7 * d.life / d.max, 0, TAU); ctx.fill(); }
+  }
+  ctx.globalAlpha = 1;
+  for (const f of floaters) { ctx.globalAlpha = Math.max(0, 1 - f.t / 0.9); text(f.txt, f.x, f.y, 44, f.color); }
+  ctx.globalAlpha = 1;
+  for (const c of confetti) {
+    ctx.save(); ctx.translate(c.x, c.y); ctx.rotate(c.rot); ctx.fillStyle = c.color;
+    ctx.fillRect(-c.w / 2, -c.h / 2, c.w, c.h); ctx.restore();
+  }
+}
+
+function drawLevelStars(cx, y, size, filledCount) {
+  const n = LEVELS.length, gap = size * 2.4;
+  for (let i = 0; i < n; i++) {
+    const x = cx + (i - (n - 1) / 2) * gap;
+    starPath(ctx, x, y, size, size * 0.45);
+    ctx.fillStyle = i < filledCount ? GOLD : 'rgba(255,255,255,0.25)'; ctx.fill();
+    ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(0,0,0,0.35)'; ctx.stroke();
+  }
+}
+
+function drawHUD() {
+  const L = LEVELS[level];
+  ctx.fillStyle = 'rgba(0,0,0,0.30)'; roundRect(ctx, 16, 14, W - 32, 66, 33); ctx.fill();
+  text('Level ' + (level + 1), 44, 47, 30, '#fff', 'left');
+  const bx = 220, bw = W - 220 - 330, by = 34, bh = 26;
+  ctx.fillStyle = 'rgba(255,255,255,0.25)'; roundRect(ctx, bx, by, bw, bh, 13); ctx.fill();
+  const k = Math.min(1, progress / L.goal);
+  if (k > 0) {
+    const gr = ctx.createLinearGradient(bx, 0, bx + bw, 0);
+    const cols = THEMES[L.theme].colors;
+    cols.forEach((c, i) => gr.addColorStop(i / (cols.length - 1), c));
+    ctx.fillStyle = gr; roundRect(ctx, bx, by, Math.max(bh, bw * k), bh, 13); ctx.fill();
+  }
+  text(`${Math.min(progress, L.goal)} / ${L.goal}`, bx + bw + 24, 47, 28, '#fff', 'left');
+  drawLevelStars(W - 130, 47, 13, level);
+}
+
+function drawGame(dt, now) {
+  const th = LEVELS[level].theme;
+  ctx.drawImage(background(th), 0, 0);
+  if (th === 'sky') drawClouds(dt);
+  for (const b of bubbles) drawSprite(b.spr, b.x, b.y, b.r);
+  drawEffects();
+  drawHUD();
+  if (debug) drawDebug();
+  if (bannerText && now < bannerUntil) text(bannerText, W / 2, H - 50, 34, '#ffe36e');
+}
+
+function drawIntro(dt, now) {
+  const L = LEVELS[level], th = THEMES[L.theme];
+  ctx.drawImage(background(L.theme), 0, 0);
+  if (L.theme === 'sky') drawClouds(dt);
+  ctx.fillStyle = 'rgba(0,0,0,0.25)'; roundRect(ctx, W / 2 - 360, 150, 720, 400, 40); ctx.fill();
+  const bounce = 1 + 0.04 * Math.sin(now / 180);
+  text('Level ' + (level + 1), W / 2, 240, 110 * bounce, '#fff');
+  text(th.name, W / 2, 335, 50, '#ffe36e');
+  const left = L.goal - progress;
+  text(progress ? `Pop ${left} more!` : `Pop ${L.goal} bubbles!`, W / 2, 410, 40, '#fff');
+  drawLevelStars(W / 2, 490, 22, level);
+}
+
+function drawLevelUp(dt, now) {
+  drawGame(dt, now);
+  ctx.fillStyle = 'rgba(0,0,0,0.25)'; ctx.fillRect(0, 0, W, H);
+  const t = (now - (phaseUntil - 4000)) / 1000, s = Math.min(1, t * 2.5);
+  const pulse = 1 + 0.05 * Math.sin(now / 150);
+  text('Great job!', W / 2, 240, 110 * s * pulse, '#fff');
+  text(`Level ${level + 1} complete`, W / 2, 340, 44, '#ffe36e');
+  const n = LEVELS.length, gap = 70;                 // the new star pops in
+  for (let i = 0; i < n; i++) {
+    const x = W / 2 + (i - (n - 1) / 2) * gap, isNew = i === level;
+    const sz = isNew ? 28 * Math.min(1.3, Math.max(0, (t - 0.5) * 3)) : 24;
+    starPath(ctx, x, 450, sz, sz * 0.45);
+    ctx.fillStyle = i <= level ? GOLD : 'rgba(255,255,255,0.25)'; ctx.fill();
+    ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(0,0,0,0.35)'; ctx.stroke();
+  }
+}
+
+function drawTrophy(x, y, s) {
+  ctx.fillStyle = GOLD; ctx.strokeStyle = '#b8860b'; ctx.lineWidth = 6;
+  ctx.beginPath(); ctx.moveTo(x - 90 * s, y - 120 * s); ctx.lineTo(x + 90 * s, y - 120 * s);
+  ctx.quadraticCurveTo(x + 85 * s, y + 10 * s, x, y + 30 * s);
+  ctx.quadraticCurveTo(x - 85 * s, y + 10 * s, x - 90 * s, y - 120 * s); ctx.fill(); ctx.stroke();
+  ctx.beginPath(); ctx.arc(x - 95 * s, y - 75 * s, 35 * s, Math.PI * 0.5, Math.PI * 1.5); ctx.stroke();
+  ctx.beginPath(); ctx.arc(x + 95 * s, y - 75 * s, 35 * s, -Math.PI * 0.5, Math.PI * 0.5); ctx.stroke();
+  ctx.fillRect(x - 14 * s, y + 25 * s, 28 * s, 45 * s);
+  roundRect(ctx, x - 70 * s, y + 68 * s, 140 * s, 32 * s, 8 * s); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#fff6c2'; starPath(ctx, x, y - 60 * s, 32 * s, 14 * s); ctx.fill();
+}
+
+function drawFinished(dt, now) {
+  ctx.drawImage(background('sunset'), 0, 0);
+  if (Math.random() < 0.15) confettiBurst(3);
+  drawEffects();
+  drawTrophy(W / 2, 250, 0.9 + 0.03 * Math.sin(now / 200));
+  text('Bubble Champion!', W / 2, 415, 84, '#fff');
+  text(`You popped ${totalPops} bubbles!`, W / 2, 495, 40, '#ffe36e');
+  drawLevelStars(W / 2, 568, 22, LEVELS.length);
+  text('Press OK to play again', W / 2, 650, 30, '#fff');
+}
+
+const startBubbles = Array.from({ length: 7 }, (_, i) => ({ x: 120 + i * 170, y: rand(150, 650), r: rand(36, 60), v: rand(15, 35), c: THEMES.sky.colors[i % 5] }));
+function drawStart(dt, now) {
+  ctx.drawImage(background('sky'), 0, 0);
+  drawClouds(dt);
+  for (const b of startBubbles) {
+    b.y -= b.v * dt; if (b.y < -b.r) b.y = H + b.r;
+    drawSprite(bubbleSprite('soap', b.c, false, 0.28), b.x + 20 * Math.sin(now / 1500 + b.x), b.y, b.r);
+  }
+  text('Bubble Pop', W / 2, 110, 104 * (1 + 0.02 * Math.sin(now / 300)), '#fff', 'center', 'rgba(20,60,140,0.6)');
+  if (camError) { text(camError, W / 2, 380, 30, '#fff', 'center', 'rgba(150,0,0,0.6)'); return; }
+  if (!camReady) { text('Starting camera...', W / 2, 380, 34); return; }
+  const pw = 380, ph = pw * CH / CW, px = W / 2 - pw / 2, py = 190;
+  ctx.fillStyle = 'rgba(0,0,0,0.35)'; roundRect(ctx, px - 10, py - 10, pw + 20, ph + 20, 16); ctx.fill();
+  ctx.drawImage(video, px, py, pw, ph);
+  text('Aim the camera so it sees the whole picture', W / 2, py + ph + 40, 26);
+  text('Press OK to play', W / 2, py + ph + 100, 52, '#ffe36e');
+}
+
+function drawCalib() {
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+  if (!calibView) return;
+  if (calibView.msg) { text(calibView.msg[0], W / 2, H / 2 - 30, 56, '#fff', 'center', null); text(calibView.msg[1], W / 2, H / 2 + 40, 28, '#bbb', 'center', null); }
+  if (calibView.dot) { ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(calibView.dot[0], calibView.dot[1], calibView.r, 0, TAU); ctx.fill(); }
+}
+
+function drawManual() {
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+  const r = manualRect();
+  ctx.drawImage(video, r.x, r.y, r.w, r.h);
+  ctx.strokeStyle = '#ffe600'; ctx.lineWidth = 10; ctx.strokeRect(5, 5, W - 10, H - 10);
+  ctx.fillStyle = '#ff3c3c';
+  for (const [x, y] of manual.pts) { ctx.beginPath(); ctx.arc(r.x + x * r.sc, r.y + y * r.sc, 7, 0, TAU); ctx.fill(); }
+  const cx = r.x + manual.cur[0] * r.sc, cy = r.y + manual.cur[1] * r.sc;
+  ctx.strokeStyle = '#ff3c3c'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(cx - 22, cy); ctx.lineTo(cx + 22, cy); ctx.moveTo(cx, cy - 22); ctx.lineTo(cx, cy + 22); ctx.stroke();
+  text(manual.reason, W / 2, 34, 22, '#bbb', 'center', null);
+  text(`Move the red + to the ${CORNERS[manual.i]} corner of the outer yellow frame, then press OK`, W / 2, 76, 26, '#ffe36e', 'center', null);
+}
+
+const dbgCanvas = document.createElement('canvas');
+function drawDebug() {
+  dbgCanvas.width = CW; dbgCanvas.height = CH;
+  const dc = dbgCanvas.getContext('2d');
+  dc.drawImage(video, 0, 0, CW, CH);
+  const img = dc.getImageData(0, 0, CW, CH);
+  for (let i = 0; i < mask.length; i++) if (mask[i]) { img.data[4 * i] = 0; img.data[4 * i + 1] = 255; img.data[4 * i + 2] = 0; }
+  dc.putImageData(img, 0, 0);
+  const pw = 320, ph = pw * CH / CW;
+  ctx.drawImage(dbgCanvas, W - pw - 10, H - ph - 10, pw, ph);
+  for (const b of bubbles) for (const [sx, sy] of SAMPLES) {
+    const px = b.x + sx * b.r, py = b.y + sy * b.r, [cx, cy] = applyH(Hp2c, px, py);
+    ctx.fillStyle = mask[(cy | 0) * CW + (cx | 0)] ? '#0f0' : '#888'; ctx.fillRect(px - 2, py - 2, 4, 4);
+  }
+  text(`sensitivity ${sens.toFixed(2)}  threshold ${thr}`, W - 14, 110, 20, '#0f0', 'right');
+}
+
+// ================================================================ sound
+let actx = null;
+function initAudio() { try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); actx.resume(); } catch (e) { actx = null; } }
+function tone(f0, f1, t0, dur, vol, type = 'sine') {
+  const o = actx.createOscillator(), g = actx.createGain();
+  o.type = type;
+  o.frequency.setValueAtTime(f0, t0); o.frequency.exponentialRampToValueAtTime(f1, t0 + dur);
+  g.gain.setValueAtTime(vol, t0); g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+  o.connect(g); g.connect(actx.destination); o.start(t0); o.stop(t0 + dur + 0.02);
+}
+const notes = (seq, gap, dur, vol, type) => { if (!actx) return; const t = actx.currentTime; seq.forEach((f, i) => tone(f, f * 1.005, t + i * gap, dur, vol, type)); };
+function popSound() { if (actx) tone(rand(650, 1050), 180, actx.currentTime, 0.14, 0.5); }
+function goldSound() { notes([1047, 1319, 1568, 2093], 0.06, 0.18, 0.25, 'triangle'); }
+function introChime() { notes([659, 784], 0.12, 0.25, 0.2, 'triangle'); }
+function fanfare() { notes([523, 659, 784, 1047, 784, 1047], 0.12, 0.3, 0.3, 'triangle'); }
+function victory() { notes([523, 523, 784, 784, 880, 880, 784, 0.0001].filter(f => f > 1), 0.22, 0.35, 0.3, 'triangle'); setTimeout(() => notes([1047, 1319, 1568, 2093], 0.1, 0.4, 0.3, 'triangle'), 1700); }
+
+// ================================================================ input
+function startGame() {
+  if (state !== 'start' || !camReady) return;
+  initAudio();
+  const el = document.documentElement;
+  try { (el.requestFullscreen || el.webkitRequestFullscreen || (() => {})).call(el); } catch (e) {}
+  const saved = loadCalib();
+  if (saved && saved.Hp2c && saved.CW === CW && saved.CH === CH) { Hp2c = saved.Hp2c; afterCalib(); }
+  else calibrate();
+}
+
+addEventListener('keydown', e => {
+  const k = e.key;
+  if (state === 'start') { if (isOK(e)) { startGame(); e.preventDefault(); } return; }
+  if (state === 'manual') { manualKey(e); return; }
+  if (state === 'calibrating') return;
+  if (state === 'finished') { if (isOK(e)) { totalPops = 0; confetti = []; beginLevel(0); e.preventDefault(); } return; }
+  if ((state === 'intro' || state === 'levelup') && isOK(e)) { phaseUntil = 0; e.preventDefault(); return; }
+  if (k === 'ArrowUp' || k === 'c') calibrate();
+  else if (k === 'm') startManual('Manual setup');
+  else if (k === 'ArrowDown' || k === 'd') debug = !debug;
+  else if (k === 'ArrowRight' || k === '+' || k === '=') { sens = Math.max(0.05, sens - 0.03); banner('Easier', 1200); }
+  else if (k === 'ArrowLeft' || k === '-') { sens = Math.min(0.6, sens + 0.03); banner('Harder', 1200); }
+  else return;
+  e.preventDefault();
+});
+screen.addEventListener('click', () => { if (state === 'start') startGame(); else if (state === 'finished') { totalPops = 0; confetti = []; beginLevel(0); } });
+
+// ================================================================ main loop
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  if (state !== 'calibrating' && state !== 'manual') updateMotion(now);
+  updateEffects(dt);
+  switch (state) {
+    case 'start': drawStart(dt, now); break;
+    case 'calibrating': drawCalib(); break;
+    case 'manual': drawManual(); break;
+    case 'intro':
+      drawIntro(dt, now);
+      if (now > phaseUntil) startPlay(now);
+      break;
+    case 'play':
+      updatePlay(dt, now);
+      if (state === 'play') drawGame(dt, now); else drawLevelUp(dt, now);
+      break;
+    case 'levelup':
+      drawLevelUp(dt, now);
+      if (now > phaseUntil) { if (level < LEVELS.length - 1) beginLevel(level + 1); else finishGame(); }
+      break;
+    case 'finished': drawFinished(dt, now); break;
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+startCamera();
+</script>
+</body>
+</html>
